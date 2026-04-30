@@ -34,6 +34,7 @@ namespace
 {
 
 constexpr size_t kNoSlot = std::numeric_limits<size_t>::max();
+constexpr int64_t kAutoThroughputLimitMultiCam = 150000000;
 std::atomic<bool> g_stop_requested{false};
 
 void SignalHandler(int)
@@ -47,7 +48,8 @@ struct Options
     size_t max_num_buffer = 4;
     int64_t max_transfer_size = -1;
     int64_t num_max_queued_urbs = -1;
-    int64_t throughput_limit = -1;
+    int64_t throughput_limit = 0;
+    int64_t throughput_budget = 0;
     double duration_seconds = 0.0;
     std::string forced_pixel_format;
     std::vector<std::string> serials;
@@ -66,7 +68,8 @@ struct Options
        << "  --max-buffers N           Pylon MaxNumBuffer value (default: 4)\n"
        << "  --max-transfer-size BYTES Optional USB MaxTransferSize override\n"
        << "  --num-urbs N              Optional USB NumMaxQueuedUrbs override\n"
-       << "  --throughput-limit BYTES  Per-camera DeviceLinkThroughputLimit override\n"
+       << "  --throughput-limit BYTES  Per-camera DeviceLinkThroughputLimit, 0 disables (default)\n"
+       << "  --throughput-budget BYTES Total throughput budget to split across cameras\n"
        << "  --duration SEC            Run for a fixed number of seconds\n"
        << "  --help                    Show this message\n";
     throw std::runtime_error(os.str());
@@ -142,6 +145,10 @@ Options ParseArgs(int argc, char** argv)
         {
             options.throughput_limit = std::stoll(need_value("--throughput-limit"));
         }
+        else if (arg == "--throughput-budget")
+        {
+            options.throughput_budget = std::stoll(need_value("--throughput-budget"));
+        }
         else if (arg == "--duration")
         {
             options.duration_seconds = std::stod(need_value("--duration"));
@@ -163,6 +170,18 @@ Options ParseArgs(int argc, char** argv)
     if (options.max_num_buffer < 2)
     {
         throw std::runtime_error("--max-buffers must be at least 2");
+    }
+    if (options.throughput_limit < 0)
+    {
+        throw std::runtime_error("--throughput-limit must be non-negative");
+    }
+    if (options.throughput_budget < 0)
+    {
+        throw std::runtime_error("--throughput-budget must be non-negative");
+    }
+    if (options.throughput_limit > 0 && options.throughput_budget > 0)
+    {
+        throw std::runtime_error("Use either --throughput-limit or --throughput-budget, not both");
     }
     return options;
 }
@@ -209,6 +228,22 @@ std::optional<int64_t> ReadIntegerNode(INodeMap& node_map, const char* name)
     return std::nullopt;
 }
 
+std::optional<std::string> ReadEnumNode(INodeMap& node_map, const char* name)
+{
+    try
+    {
+        CEnumParameter parameter(node_map, name);
+        if (parameter.IsValid() && IsReadable(parameter.GetNode()))
+        {
+            return parameter.ToString().c_str();
+        }
+    }
+    catch (const GenericException&)
+    {
+    }
+    return std::nullopt;
+}
+
 bool OverrideIntegerNode(INodeMap& node_map, const char* name, int64_t value, std::vector<std::string>& notes)
 {
     try
@@ -246,6 +281,48 @@ bool OverrideEnumNode(INodeMap& node_map, const char* name, const char* value, s
     }
     return false;
 }
+
+class SafeContinuousConfiguration : public CConfigurationEventHandler
+{
+public:
+    void OnOpened(CInstantCamera& camera) override
+    {
+        try
+        {
+            INodeMap& node_map = camera.GetNodeMap();
+            CConfigurationHelper::DisableAllTriggers(node_map);
+            CConfigurationHelper::DisableCompression(node_map);
+            CConfigurationHelper::DisableGenDC(node_map);
+            CConfigurationHelper::SelectRangeComponent(node_map);
+
+            try
+            {
+                CEnumParameter acquisition_mode(node_map, "AcquisitionMode");
+                if (acquisition_mode.IsValid() && IsWritable(acquisition_mode.GetNode()))
+                {
+                    acquisition_mode.TrySetValue("Continuous");
+                }
+            }
+            catch (const GenericException&)
+            {
+            }
+
+            CConfigurationHelper::ProbePacketSize(camera.GetStreamGrabberNodeMap());
+        }
+        catch (const GenericException& e)
+        {
+            throw RUNTIME_EXCEPTION("Could not apply safe configuration. Pylon::GenericException msg=%hs", e.what());
+        }
+        catch (const std::exception& e)
+        {
+            throw RUNTIME_EXCEPTION("Could not apply safe configuration. std::exception msg=%hs", e.what());
+        }
+        catch (...)
+        {
+            throw RUNTIME_EXCEPTION("Could not apply safe configuration. Unknown exception.");
+        }
+    }
+};
 
 enum class CopyMode
 {
@@ -390,15 +467,6 @@ public:
         {
             error = DescribeGError(parse_error);
             g_error_free_(parse_error);
-            if (pipeline)
-            {
-                gst_object_unref_(pipeline);
-            }
-            return nullptr;
-        }
-        if (!pipeline)
-        {
-            error = "gst_parse_launch returned no pipeline";
             return nullptr;
         }
         return pipeline;
@@ -419,7 +487,7 @@ public:
         return gst_buffer_new_allocate_(nullptr, size, nullptr);
     }
 
-    size_t BufferFill(GstBuffer* buffer, const uint8_t* data, size_t size) const
+    size_t BufferFill(GstBuffer* buffer, const void* data, size_t size) const
     {
         return gst_buffer_fill_(buffer, 0, data, size);
     }
@@ -434,9 +502,9 @@ public:
         return gst_app_src_push_buffer_(appsrc, buffer);
     }
 
-    void AppSrcEndOfStream(GstAppSrc* appsrc) const
+    GstFlowReturn AppSrcEndOfStream(GstAppSrc* appsrc) const
     {
-        gst_app_src_end_of_stream_(appsrc);
+        return gst_app_src_end_of_stream_(appsrc);
     }
 
     void ObjectUnref(void* object) const
@@ -559,14 +627,14 @@ std::string BuildSinkProperties(const std::string& sink_name)
 
 std::string BuildPipelineDescription(uint32_t width,
                                      uint32_t height,
-                                     size_t frame_bytes,
                                      const std::string& caps_format,
                                      const std::string& sink_name)
 {
+    (void)width;
+    (void)height;
     std::ostringstream os;
     os << "appsrc name=src is-live=true do-timestamp=true block=true format=time "
-       << "max-bytes=" << frame_bytes
-       << " caps=\"video/x-raw,format=(string)" << caps_format
+       << "caps=\"video/x-raw,format=(string)" << caps_format
        << ",width=(int)" << width
        << ",height=(int)" << height
        << "\" ! queue leaky=downstream max-size-buffers=1 max-size-bytes=0 max-size-time=0 ! "
@@ -585,7 +653,6 @@ public:
 
     bool Start(uint32_t width,
                uint32_t height,
-               size_t frame_bytes,
                const std::string& caps_format,
                const std::vector<std::string>& sink_candidates,
                std::string& error)
@@ -600,7 +667,7 @@ public:
 
         for (const std::string& sink : sink_candidates)
         {
-            if (StartWithSink(api, width, height, frame_bytes, caps_format, sink, error))
+            if (StartWithSink(api, width, height, caps_format, sink, error))
             {
                 active_sink_ = sink;
                 return true;
@@ -674,13 +741,12 @@ private:
     bool StartWithSink(GStreamerApi& api,
                        uint32_t width,
                        uint32_t height,
-                       size_t frame_bytes,
                        const std::string& caps_format,
                        const std::string& sink_name,
                        std::string& error)
     {
         const std::string pipeline_description =
-            BuildPipelineDescription(width, height, frame_bytes, caps_format, sink_name);
+            BuildPipelineDescription(width, height, caps_format, sink_name);
 
         GstElement* pipeline = api.ParseLaunch(pipeline_description, error);
         if (!pipeline)
@@ -830,26 +896,54 @@ public:
     }
 
 private:
+    int64_t SelectThroughputLimit() const
+    {
+        if (options_.throughput_limit > 0)
+        {
+            return options_.throughput_limit;
+        }
+        if (options_.throughput_budget > 0)
+        {
+            return std::max<int64_t>(1, options_.throughput_budget / static_cast<int64_t>(options_.camera_count));
+        }
+        if (options_.camera_count >= 2)
+        {
+            return kAutoThroughputLimitMultiCam;
+        }
+        return 0;
+    }
+
     void Configure()
     {
         model_ = camera_.GetDeviceInfo().GetModelName();
         serial_ = camera_.GetDeviceInfo().GetSerialNumber();
         camera_.MaxNumBuffer = options_.max_num_buffer;
         camera_.OutputQueueSize = 1;
-
         camera_.Open();
         CAcquireContinuousConfiguration().OnOpened(camera_);
 
         INodeMap& node_map = camera_.GetNodeMap();
         INodeMap& stream_map = camera_.GetStreamGrabberNodeMap();
 
-        if (options_.max_transfer_size > 0)
+        int64_t transfer_size = options_.max_transfer_size;
+        if (transfer_size <= 0 && options_.camera_count >= 3)
         {
-            OverrideIntegerNode(stream_map, "MaxTransferSize", options_.max_transfer_size, notes_);
+            transfer_size = 1048576;
+            notes_.push_back("MaxTransferSize(auto)=1048576");
         }
-        if (options_.num_max_queued_urbs > 0)
+        if (transfer_size > 0)
         {
-            OverrideIntegerNode(stream_map, "NumMaxQueuedUrbs", options_.num_max_queued_urbs, notes_);
+            OverrideIntegerNode(stream_map, "MaxTransferSize", transfer_size, notes_);
+        }
+        int64_t queued_urbs = options_.num_max_queued_urbs;
+        if (queued_urbs <= 0 && options_.camera_count >= 3)
+        {
+            queued_urbs = 32;
+            notes_.push_back("NumMaxQueuedUrbs(auto)=32");
+        }
+        if (queued_urbs > 0)
+        {
+            OverrideIntegerNode(stream_map, "NumMaxQueuedUrbs", queued_urbs, notes_);
         }
 
         if (const auto value = ReadIntegerNode(stream_map, "MaxTransferSize"))
@@ -861,16 +955,34 @@ private:
             notes_.push_back("NumMaxQueuedUrbs(current)=" + std::to_string(*value));
         }
 
-        const int64_t auto_throughput_limit =
-            options_.throughput_limit > 0 ? options_.throughput_limit :
-            (options_.camera_count > 1 ? 150000000 : -1);
+        const int64_t throughput_limit = SelectThroughputLimit();
 
-        if (auto_throughput_limit > 0)
+        if (throughput_limit > 0)
         {
             OverrideEnumNode(node_map, "DeviceLinkThroughputLimitMode", "On", notes_);
-            OverrideIntegerNode(node_map, "DeviceLinkThroughputLimit", auto_throughput_limit, notes_);
+            OverrideIntegerNode(node_map, "DeviceLinkThroughputLimit", throughput_limit, notes_);
+            if (options_.throughput_budget > 0)
+            {
+                notes_.push_back("ThroughputBudget(total)=" + std::to_string(options_.throughput_budget));
+                notes_.push_back("ThroughputBudget(per_camera)=" + std::to_string(throughput_limit));
+            }
+        }
+        else
+        {
+            if (OverrideEnumNode(node_map, "DeviceLinkThroughputLimitMode", "Off", notes_))
+            {
+                notes_.push_back("ThroughputLimit(disabled)");
+            }
+            else
+            {
+                notes_.push_back("ThroughputLimit(disable not supported)");
+            }
         }
 
+        if (const auto value = ReadEnumNode(node_map, "DeviceLinkThroughputLimitMode"))
+        {
+            notes_.push_back("DeviceLinkThroughputLimitMode(current)=" + *value);
+        }
         if (const auto value = ReadIntegerNode(node_map, "DeviceLinkThroughputLimit"))
         {
             notes_.push_back("DeviceLinkThroughputLimit(current)=" + std::to_string(*value));
@@ -891,11 +1003,11 @@ private:
             else
             {
                 static const std::array<const char*, 10> kPreferredFormats{
+                    "Mono8",
                     "BayerRG8",
                     "BayerGR8",
                     "BayerGB8",
                     "BayerBG8",
-                    "Mono8",
                     "YCbCr422_8",
                     "RGB8",
                     "RGB8Packed",
@@ -1066,7 +1178,7 @@ private:
         converter_.OutputPaddingX = 0;
 
         std::string error;
-        if (!display_.Start(width_, height_, frame_bytes_, format.caps_format, options_.sink_candidates, error))
+        if (!display_.Start(width_, height_, format.caps_format, options_.sink_candidates, error))
         {
             throw std::runtime_error(label_ + ": " + error);
         }
@@ -1264,6 +1376,13 @@ int main(int argc, char** argv)
         std::signal(SIGPIPE, SIG_IGN);
 
         PylonInitialize();
+        struct PylonGuard
+        {
+            ~PylonGuard()
+            {
+                PylonTerminate();
+            }
+        } pylon_guard;
 
         const DeviceInfoList_t devices = SelectDevices(options);
 
@@ -1341,19 +1460,17 @@ int main(int argc, char** argv)
             }
         }
 
-        PylonTerminate();
+        workers.clear();
         return ok ? 0 : 1;
     }
     catch (const GenericException& e)
     {
         std::cerr << e.GetDescription() << '\n';
-        PylonTerminate();
         return 1;
     }
     catch (const std::exception& e)
     {
         std::cerr << e.what() << '\n';
-        PylonTerminate();
         return 1;
     }
 }
