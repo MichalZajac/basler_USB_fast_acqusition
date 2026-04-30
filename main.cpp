@@ -8,6 +8,7 @@
 #include <csignal>
 #include <cstdint>
 #include <cstring>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <iostream>
@@ -258,7 +259,7 @@ struct OutputFormat
 {
     CopyMode mode = CopyMode::ConvertToBgr;
     EPixelType pixel_type = PixelType_BGR8packed;
-    std::string gst_format = "bgr";
+    std::string caps_format = "BGR";
     size_t bytes_per_pixel = 3;
     std::string description = "BGR8 (converted)";
 };
@@ -268,14 +269,310 @@ OutputFormat SelectOutputFormat(EPixelType source_pixel_type)
     switch (source_pixel_type)
     {
     case PixelType_BGR8packed:
-        return {CopyMode::DirectBgr, PixelType_BGR8packed, "bgr", 3, "BGR8 direct"};
+        return {CopyMode::DirectBgr, PixelType_BGR8packed, "BGR", 3, "BGR8 direct"};
     case PixelType_RGB8packed:
-        return {CopyMode::DirectRgb, PixelType_RGB8packed, "rgb", 3, "RGB8 direct"};
+        return {CopyMode::DirectRgb, PixelType_RGB8packed, "RGB", 3, "RGB8 direct"};
     case PixelType_Mono8:
-        return {CopyMode::DirectGray, PixelType_Mono8, "gray8", 1, "Mono8 direct"};
+        return {CopyMode::DirectGray, PixelType_Mono8, "GRAY8", 1, "Mono8 direct"};
     default:
         return {};
     }
+}
+
+using gboolean = int;
+using gsize = size_t;
+using gchar = char;
+
+struct GError
+{
+    uint32_t domain = 0;
+    int code = 0;
+    gchar* message = nullptr;
+};
+
+struct GstElement;
+struct GstBuffer;
+struct GstMiniObject;
+struct GstAppSrc;
+
+enum GstState
+{
+    GST_STATE_VOID_PENDING = 0,
+    GST_STATE_NULL = 1,
+    GST_STATE_READY = 2,
+    GST_STATE_PAUSED = 3,
+    GST_STATE_PLAYING = 4
+};
+
+enum GstStateChangeReturn
+{
+    GST_STATE_CHANGE_FAILURE = 0,
+    GST_STATE_CHANGE_SUCCESS = 1,
+    GST_STATE_CHANGE_ASYNC = 2,
+    GST_STATE_CHANGE_NO_PREROLL = 3
+};
+
+using GstFlowReturn = int;
+constexpr GstFlowReturn GST_FLOW_OK = 0;
+
+std::string DescribeGError(const GError* error)
+{
+    if (!error || !error->message)
+    {
+        return "unknown GStreamer error";
+    }
+    return error->message;
+}
+
+std::string DescribeDlError(const char* library_name)
+{
+    std::ostringstream os;
+    os << "failed to load " << library_name << ": " << dlerror();
+    return os.str();
+}
+
+template <typename T>
+bool LoadSymbol(void* handle, const char* name, T& target, std::string& error)
+{
+    dlerror();
+    target = reinterpret_cast<T>(dlsym(handle, name));
+    if (const char* dlsym_error = dlerror())
+    {
+        std::ostringstream os;
+        os << "failed to resolve " << name << ": " << dlsym_error;
+        error = os.str();
+        return false;
+    }
+    return true;
+}
+
+class GStreamerApi
+{
+public:
+    static GStreamerApi& Instance()
+    {
+        static GStreamerApi api;
+        return api;
+    }
+
+    bool EnsureInitialized(std::string& error)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!LoadLocked(error))
+        {
+            return false;
+        }
+        if (initialized_)
+        {
+            return true;
+        }
+
+        GError* init_error = nullptr;
+        if (!gst_init_check_(nullptr, nullptr, &init_error))
+        {
+            error = DescribeGError(init_error);
+            if (init_error)
+            {
+                g_error_free_(init_error);
+            }
+            return false;
+        }
+
+        initialized_ = true;
+        return true;
+    }
+
+    GstElement* ParseLaunch(const std::string& description, std::string& error)
+    {
+        GError* parse_error = nullptr;
+        GstElement* pipeline = gst_parse_launch_(description.c_str(), &parse_error);
+        if (parse_error)
+        {
+            error = DescribeGError(parse_error);
+            g_error_free_(parse_error);
+            if (pipeline)
+            {
+                gst_object_unref_(pipeline);
+            }
+            return nullptr;
+        }
+        if (!pipeline)
+        {
+            error = "gst_parse_launch returned no pipeline";
+            return nullptr;
+        }
+        return pipeline;
+    }
+
+    GstElement* BinGetByName(GstElement* pipeline, const char* name) const
+    {
+        return gst_bin_get_by_name_(pipeline, name);
+    }
+
+    GstStateChangeReturn ElementSetState(GstElement* element, GstState state) const
+    {
+        return gst_element_set_state_(element, state);
+    }
+
+    GstBuffer* BufferNewAllocate(size_t size) const
+    {
+        return gst_buffer_new_allocate_(nullptr, size, nullptr);
+    }
+
+    size_t BufferFill(GstBuffer* buffer, const uint8_t* data, size_t size) const
+    {
+        return gst_buffer_fill_(buffer, 0, data, size);
+    }
+
+    void BufferUnref(GstBuffer* buffer) const
+    {
+        gst_mini_object_unref_(reinterpret_cast<GstMiniObject*>(buffer));
+    }
+
+    GstFlowReturn AppSrcPushBuffer(GstAppSrc* appsrc, GstBuffer* buffer) const
+    {
+        return gst_app_src_push_buffer_(appsrc, buffer);
+    }
+
+    void AppSrcEndOfStream(GstAppSrc* appsrc) const
+    {
+        gst_app_src_end_of_stream_(appsrc);
+    }
+
+    void ObjectUnref(void* object) const
+    {
+        gst_object_unref_(object);
+    }
+
+private:
+    using GErrorFreeFn = void (*)(GError*);
+    using GstInitCheckFn = gboolean (*)(int*, char***, GError**);
+    using GstParseLaunchFn = GstElement* (*)(const gchar*, GError**);
+    using GstBinGetByNameFn = GstElement* (*)(GstElement*, const gchar*);
+    using GstElementSetStateFn = GstStateChangeReturn (*)(GstElement*, GstState);
+    using GstBufferNewAllocateFn = GstBuffer* (*)(void*, gsize, void*);
+    using GstBufferFillFn = gsize (*)(GstBuffer*, gsize, const void*, gsize);
+    using GstMiniObjectUnrefFn = void (*)(GstMiniObject*);
+    using GstAppSrcPushBufferFn = GstFlowReturn (*)(GstAppSrc*, GstBuffer*);
+    using GstAppSrcEndOfStreamFn = GstFlowReturn (*)(GstAppSrc*);
+    using GstObjectUnrefFn = void (*)(void*);
+
+    bool LoadLocked(std::string& error)
+    {
+        if (loaded_)
+        {
+            return true;
+        }
+        if (load_failed_)
+        {
+            error = load_error_;
+            return false;
+        }
+
+        glib_handle_ = dlopen("libglib-2.0.so.0", RTLD_NOW | RTLD_LOCAL);
+        if (!glib_handle_)
+        {
+            load_error_ = DescribeDlError("libglib-2.0.so.0");
+            load_failed_ = true;
+            error = load_error_;
+            return false;
+        }
+
+        gst_handle_ = dlopen("libgstreamer-1.0.so.0", RTLD_NOW | RTLD_LOCAL);
+        if (!gst_handle_)
+        {
+            load_error_ = DescribeDlError("libgstreamer-1.0.so.0");
+            load_failed_ = true;
+            error = load_error_;
+            return false;
+        }
+
+        gst_app_handle_ = dlopen("libgstapp-1.0.so.0", RTLD_NOW | RTLD_LOCAL);
+        if (!gst_app_handle_)
+        {
+            load_error_ = DescribeDlError("libgstapp-1.0.so.0");
+            load_failed_ = true;
+            error = load_error_;
+            return false;
+        }
+
+        if (!LoadSymbol(glib_handle_, "g_error_free", g_error_free_, load_error_) ||
+            !LoadSymbol(gst_handle_, "gst_init_check", gst_init_check_, load_error_) ||
+            !LoadSymbol(gst_handle_, "gst_parse_launch", gst_parse_launch_, load_error_) ||
+            !LoadSymbol(gst_handle_, "gst_bin_get_by_name", gst_bin_get_by_name_, load_error_) ||
+            !LoadSymbol(gst_handle_, "gst_element_set_state", gst_element_set_state_, load_error_) ||
+            !LoadSymbol(gst_handle_, "gst_buffer_new_allocate", gst_buffer_new_allocate_, load_error_) ||
+            !LoadSymbol(gst_handle_, "gst_buffer_fill", gst_buffer_fill_, load_error_) ||
+            !LoadSymbol(gst_handle_, "gst_mini_object_unref", gst_mini_object_unref_, load_error_) ||
+            !LoadSymbol(gst_handle_, "gst_object_unref", gst_object_unref_, load_error_) ||
+            !LoadSymbol(gst_app_handle_, "gst_app_src_push_buffer", gst_app_src_push_buffer_, load_error_) ||
+            !LoadSymbol(gst_app_handle_, "gst_app_src_end_of_stream", gst_app_src_end_of_stream_, load_error_))
+        {
+            load_failed_ = true;
+            error = load_error_;
+            return false;
+        }
+
+        loaded_ = true;
+        return true;
+    }
+
+    std::mutex mutex_;
+    bool loaded_ = false;
+    bool initialized_ = false;
+    bool load_failed_ = false;
+    std::string load_error_;
+    void* glib_handle_ = nullptr;
+    void* gst_handle_ = nullptr;
+    void* gst_app_handle_ = nullptr;
+    GErrorFreeFn g_error_free_ = nullptr;
+    GstInitCheckFn gst_init_check_ = nullptr;
+    GstParseLaunchFn gst_parse_launch_ = nullptr;
+    GstBinGetByNameFn gst_bin_get_by_name_ = nullptr;
+    GstElementSetStateFn gst_element_set_state_ = nullptr;
+    GstBufferNewAllocateFn gst_buffer_new_allocate_ = nullptr;
+    GstBufferFillFn gst_buffer_fill_ = nullptr;
+    GstMiniObjectUnrefFn gst_mini_object_unref_ = nullptr;
+    GstAppSrcPushBufferFn gst_app_src_push_buffer_ = nullptr;
+    GstAppSrcEndOfStreamFn gst_app_src_end_of_stream_ = nullptr;
+    GstObjectUnrefFn gst_object_unref_ = nullptr;
+};
+
+std::string BuildSinkProperties(const std::string& sink_name)
+{
+    std::ostringstream os;
+    os << " sync=false";
+    if (sink_name == "glimagesink" || sink_name == "xvimagesink" || sink_name == "ximagesink")
+    {
+        os << " force-aspect-ratio=false"
+           << " show-preroll-frame=false"
+           << " enable-last-sample=false"
+           << " qos=true"
+           << " max-lateness=0";
+        if (sink_name != "glimagesink")
+        {
+            os << " processing-deadline=0";
+        }
+    }
+    return os.str();
+}
+
+std::string BuildPipelineDescription(uint32_t width,
+                                     uint32_t height,
+                                     size_t frame_bytes,
+                                     const std::string& caps_format,
+                                     const std::string& sink_name)
+{
+    std::ostringstream os;
+    os << "appsrc name=src is-live=true do-timestamp=true block=true format=time "
+       << "max-bytes=" << frame_bytes
+       << " caps=\"video/x-raw,format=(string)" << caps_format
+       << ",width=(int)" << width
+       << ",height=(int)" << height
+       << "\" ! queue leaky=downstream max-size-buffers=1 max-size-bytes=0 max-size-time=0 ! "
+       << "videoconvert n-threads=1 ! ";
+    os << sink_name << BuildSinkProperties(sink_name);
+    return os.str();
 }
 
 class DisplayProcess
@@ -289,14 +586,21 @@ public:
     bool Start(uint32_t width,
                uint32_t height,
                size_t frame_bytes,
-               const std::string& gst_format,
+               const std::string& caps_format,
                const std::vector<std::string>& sink_candidates,
                std::string& error)
     {
         Stop();
+
+        GStreamerApi& api = GStreamerApi::Instance();
+        if (!api.EnsureInitialized(error))
+        {
+            return false;
+        }
+
         for (const std::string& sink : sink_candidates)
         {
-            if (StartWithSink(width, height, frame_bytes, gst_format, sink, error))
+            if (StartWithSink(api, width, height, frame_bytes, caps_format, sink, error))
             {
                 active_sink_ = sink;
                 return true;
@@ -307,45 +611,55 @@ public:
 
     bool WriteFrame(const uint8_t* data, size_t size, std::string& error)
     {
-        size_t written = 0;
-        while (written < size)
+        if (!appsrc_)
         {
-            const ssize_t rc = write(write_fd_, data + written, size - written);
-            if (rc > 0)
-            {
-                written += static_cast<size_t>(rc);
-                continue;
-            }
-            if (rc < 0 && errno == EINTR)
-            {
-                continue;
-            }
+            error = "display pipeline is not running";
+            return false;
+        }
 
+        const GStreamerApi& api = GStreamerApi::Instance();
+        GstBuffer* buffer = api.BufferNewAllocate(size);
+        if (!buffer)
+        {
+            error = "failed to allocate GStreamer buffer";
+            return false;
+        }
+
+        if (api.BufferFill(buffer, data, size) != size)
+        {
+            api.BufferUnref(buffer);
+            error = "failed to copy frame into GStreamer buffer";
+            return false;
+        }
+
+        const GstFlowReturn rc = api.AppSrcPushBuffer(reinterpret_cast<GstAppSrc*>(appsrc_), buffer);
+        if (rc < GST_FLOW_OK)
+        {
             std::ostringstream os;
-            os << "display sink write failed: " << std::strerror(errno);
+            os << "appsrc push failed: " << rc;
             error = os.str();
             return false;
         }
+
         return true;
     }
 
     void Stop()
     {
-        if (write_fd_ >= 0)
+        if (appsrc_)
         {
-            close(write_fd_);
-            write_fd_ = -1;
+            const GStreamerApi& api = GStreamerApi::Instance();
+            api.AppSrcEndOfStream(reinterpret_cast<GstAppSrc*>(appsrc_));
+            api.ObjectUnref(appsrc_);
+            appsrc_ = nullptr;
         }
 
-        if (pid_ > 0)
+        if (pipeline_)
         {
-            int status = 0;
-            if (waitpid(pid_, &status, WNOHANG) == 0)
-            {
-                kill(pid_, SIGTERM);
-                waitpid(pid_, &status, 0);
-            }
-            pid_ = -1;
+            const GStreamerApi& api = GStreamerApi::Instance();
+            api.ElementSetState(pipeline_, GST_STATE_NULL);
+            api.ObjectUnref(pipeline_);
+            pipeline_ = nullptr;
         }
 
         active_sink_.clear();
@@ -357,107 +671,49 @@ public:
     }
 
 private:
-    bool StartWithSink(uint32_t width,
+    bool StartWithSink(GStreamerApi& api,
+                       uint32_t width,
                        uint32_t height,
                        size_t frame_bytes,
-                       const std::string& gst_format,
+                       const std::string& caps_format,
                        const std::string& sink_name,
                        std::string& error)
     {
-        int pipe_fds[2] = {-1, -1};
-        if (pipe(pipe_fds) != 0)
+        const std::string pipeline_description =
+            BuildPipelineDescription(width, height, frame_bytes, caps_format, sink_name);
+
+        GstElement* pipeline = api.ParseLaunch(pipeline_description, error);
+        if (!pipeline)
         {
-            std::ostringstream os;
-            os << "pipe() failed: " << std::strerror(errno);
-            error = os.str();
             return false;
         }
 
-        const pid_t child = fork();
-        if (child < 0)
+        GstElement* appsrc = api.BinGetByName(pipeline, "src");
+        if (!appsrc)
         {
-            close(pipe_fds[0]);
-            close(pipe_fds[1]);
-            std::ostringstream os;
-            os << "fork() failed: " << std::strerror(errno);
-            error = os.str();
+            api.ObjectUnref(pipeline);
+            error = "failed to locate appsrc in pipeline";
             return false;
         }
 
-        if (child == 0)
+        if (api.ElementSetState(pipeline, GST_STATE_PLAYING) == GST_STATE_CHANGE_FAILURE)
         {
-            dup2(pipe_fds[0], STDIN_FILENO);
-            close(pipe_fds[0]);
-            close(pipe_fds[1]);
-
-            std::vector<std::string> args;
-            args.emplace_back("gst-launch-1.0");
-            args.emplace_back("-q");
-            args.emplace_back("fdsrc");
-            args.emplace_back("fd=0");
-            args.emplace_back(("blocksize=" + std::to_string(frame_bytes)));
-            args.emplace_back("!");
-            args.emplace_back("rawvideoparse");
-            args.emplace_back("framerate=60/1");
-            args.emplace_back("format=" + gst_format);
-            args.emplace_back("width=" + std::to_string(width));
-            args.emplace_back("height=" + std::to_string(height));
-            args.emplace_back("!");
-            args.emplace_back("videoconvert");
-            args.emplace_back("n-threads=1");
-            args.emplace_back("!");
-            args.emplace_back(sink_name);
-            args.emplace_back("sync=false");
-
-            if (sink_name == "glimagesink" || sink_name == "xvimagesink" || sink_name == "ximagesink")
-            {
-                args.emplace_back("force-aspect-ratio=false");
-                args.emplace_back("show-preroll-frame=false");
-                args.emplace_back("enable-last-sample=false");
-                args.emplace_back("qos=true");
-                args.emplace_back("max-lateness=0");
-                if (sink_name != "glimagesink")
-                {
-                    args.emplace_back("processing-deadline=0");
-                }
-            }
-
-            std::vector<char*> argv;
-            argv.reserve(args.size() + 1);
-            for (std::string& arg : args)
-            {
-                argv.push_back(arg.data());
-            }
-            argv.push_back(nullptr);
-
-            execvp(argv[0], argv.data());
-            _exit(127);
-        }
-
-        close(pipe_fds[0]);
-        write_fd_ = pipe_fds[1];
-        pid_ = child;
-
-        std::this_thread::sleep_for(std::chrono::milliseconds(200));
-
-        int status = 0;
-        if (waitpid(pid_, &status, WNOHANG) == pid_)
-        {
-            close(write_fd_);
-            write_fd_ = -1;
-            pid_ = -1;
-
+            api.ObjectUnref(appsrc);
+            api.ElementSetState(pipeline, GST_STATE_NULL);
+            api.ObjectUnref(pipeline);
             std::ostringstream os;
             os << "failed to start sink '" << sink_name << "'";
             error = os.str();
             return false;
         }
 
+        pipeline_ = pipeline;
+        appsrc_ = appsrc;
         return true;
     }
 
-    int write_fd_ = -1;
-    pid_t pid_ = -1;
+    GstElement* pipeline_ = nullptr;
+    GstElement* appsrc_ = nullptr;
     std::string active_sink_;
 };
 
@@ -810,7 +1066,7 @@ private:
         converter_.OutputPaddingX = 0;
 
         std::string error;
-        if (!display_.Start(width_, height_, frame_bytes_, format.gst_format, options_.sink_candidates, error))
+        if (!display_.Start(width_, height_, frame_bytes_, format.caps_format, options_.sink_candidates, error))
         {
             throw std::runtime_error(label_ + ": " + error);
         }

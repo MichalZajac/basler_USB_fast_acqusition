@@ -10,7 +10,7 @@ Design choices:
 - prefer sensor-native low-bandwidth formats such as `Bayer*8` or `Mono8` on the camera side
 - direct pass-through for `BGR8`, `RGB8`, or `Mono8` when that is already the active camera format
 - pylon conversion to packed `BGR8` only when the incoming format needs host-side conversion for display
-- one GStreamer sink process per camera window on Linux
+- one in-process GStreamer pipeline per camera window on Linux
 - automatic per-camera USB throughput cap when multiple cameras are used
 
 It defaults to the first two detected cameras.
@@ -45,6 +45,7 @@ Useful options:
 Notes:
 
 - The default sink order is `xvimagesink`, `ximagesink`, `autovideosink`.
+- The display path binds to the installed GStreamer runtime libraries dynamically, so no GStreamer development package is needed just to build this app.
 - `glimagesink` can still be forced explicitly on desktops where the GL stack is known-good.
 - With multiple USB cameras, the app automatically enables `DeviceLinkThroughputLimitMode=On` and applies a per-camera limit unless you override it.
 - `autovideosink` is the compatibility fallback.
