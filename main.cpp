@@ -3,16 +3,20 @@
 
 #include <array>
 #include <atomic>
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
+#include <dirent.h>
 #include <csignal>
 #include <cstdint>
 #include <cstring>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <fstream>
 #include <iostream>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -34,7 +38,7 @@ namespace
 {
 
 constexpr size_t kNoSlot = std::numeric_limits<size_t>::max();
-constexpr int64_t kAutoThroughputLimitMultiCam = 150000000;
+constexpr int64_t kDefaultSharedUsbControllerBudget = 320000000;
 std::atomic<bool> g_stop_requested{false};
 
 void SignalHandler(int)
@@ -49,7 +53,10 @@ struct Options
     int64_t max_transfer_size = -1;
     int64_t num_max_queued_urbs = -1;
     int64_t throughput_limit = 0;
+    bool throughput_limit_force_off = false;
     int64_t throughput_budget = 0;
+    int64_t shared_usb_controller_budget = kDefaultSharedUsbControllerBudget;
+    double target_fps = 0.0;
     double duration_seconds = 0.0;
     std::string forced_pixel_format;
     std::vector<std::string> serials;
@@ -68,8 +75,11 @@ struct Options
        << "  --max-buffers N           Pylon MaxNumBuffer value (default: 4)\n"
        << "  --max-transfer-size BYTES Optional USB MaxTransferSize override\n"
        << "  --num-urbs N              Optional USB NumMaxQueuedUrbs override\n"
-       << "  --throughput-limit BYTES  Per-camera DeviceLinkThroughputLimit, 0 disables (default)\n"
+       << "  --throughput-limit BYTES  Per-camera DeviceLinkThroughputLimit, -1 force off, 0 auto (default)\n"
        << "  --throughput-budget BYTES Total throughput budget to split across cameras\n"
+       << "  --usb-controller-budget BYTES  Auto FPS budget per shared USB3 controller (default: "
+       << kDefaultSharedUsbControllerBudget << ")\n"
+       << "  --target-fps FPS          Cap each camera's AcquisitionFrameRate to FPS (0 = max)\n"
        << "  --duration SEC            Run for a fixed number of seconds\n"
        << "  --help                    Show this message\n";
     throw std::runtime_error(os.str());
@@ -143,11 +153,29 @@ Options ParseArgs(int argc, char** argv)
         }
         else if (arg == "--throughput-limit")
         {
-            options.throughput_limit = std::stoll(need_value("--throughput-limit"));
+            const int64_t value = std::stoll(need_value("--throughput-limit"));
+            if (value < 0)
+            {
+                options.throughput_limit_force_off = true;
+                options.throughput_limit = 0;
+            }
+            else
+            {
+                options.throughput_limit_force_off = false;
+                options.throughput_limit = value;
+            }
         }
         else if (arg == "--throughput-budget")
         {
             options.throughput_budget = std::stoll(need_value("--throughput-budget"));
+        }
+        else if (arg == "--usb-controller-budget")
+        {
+            options.shared_usb_controller_budget = std::stoll(need_value("--usb-controller-budget"));
+        }
+        else if (arg == "--target-fps")
+        {
+            options.target_fps = std::stod(need_value("--target-fps"));
         }
         else if (arg == "--duration")
         {
@@ -171,17 +199,21 @@ Options ParseArgs(int argc, char** argv)
     {
         throw std::runtime_error("--max-buffers must be at least 2");
     }
-    if (options.throughput_limit < 0)
-    {
-        throw std::runtime_error("--throughput-limit must be non-negative");
-    }
     if (options.throughput_budget < 0)
     {
         throw std::runtime_error("--throughput-budget must be non-negative");
     }
+    if (options.shared_usb_controller_budget < 0)
+    {
+        throw std::runtime_error("--usb-controller-budget must be non-negative");
+    }
     if (options.throughput_limit > 0 && options.throughput_budget > 0)
     {
         throw std::runtime_error("Use either --throughput-limit or --throughput-budget, not both");
+    }
+    if (options.target_fps < 0.0)
+    {
+        throw std::runtime_error("--target-fps must be non-negative");
     }
     return options;
 }
@@ -198,6 +230,112 @@ std::string Join(const std::vector<std::string>& values, std::string_view delimi
         os << values[i];
     }
     return os.str();
+}
+
+std::string Trim(std::string text)
+{
+    while (!text.empty() && (text.back() == '\n' || text.back() == '\r' || text.back() == '\t' || text.back() == ' '))
+    {
+        text.pop_back();
+    }
+    size_t first = 0;
+    while (first < text.size() && (text[first] == '\n' || text[first] == '\r' || text[first] == '\t' || text[first] == ' '))
+    {
+        ++first;
+    }
+    if (first > 0)
+    {
+        text.erase(0, first);
+    }
+    return text;
+}
+
+std::optional<std::string> ReadTextFile(const std::string& path)
+{
+    std::ifstream input(path);
+    if (!input)
+    {
+        return std::nullopt;
+    }
+
+    std::ostringstream os;
+    os << input.rdbuf();
+    return Trim(os.str());
+}
+
+std::optional<int64_t> ReadInt64File(const std::string& path)
+{
+    const auto text = ReadTextFile(path);
+    if (!text || text->empty())
+    {
+        return std::nullopt;
+    }
+    try
+    {
+        return std::stoll(*text);
+    }
+    catch (const std::exception&)
+    {
+        return std::nullopt;
+    }
+}
+
+struct UsbCameraLocation
+{
+    std::string sysfs_name;
+    std::string bus;
+    std::string controller;
+};
+
+struct CameraTopology
+{
+    bool detected = false;
+    std::string sysfs_name;
+    std::string bus;
+    std::string controller;
+    size_t controller_camera_count = 1;
+};
+
+std::map<std::string, UsbCameraLocation> DiscoverUsbCamerasBySerial()
+{
+    std::map<std::string, UsbCameraLocation> cameras;
+    DIR* dir = opendir("/sys/bus/usb/devices");
+    if (!dir)
+    {
+        return cameras;
+    }
+
+    while (dirent* entry = readdir(dir))
+    {
+        const std::string name = entry->d_name;
+        if (name == "." || name == ".." || name.rfind("usb", 0) == 0)
+        {
+            continue;
+        }
+
+        const std::string base = "/sys/bus/usb/devices/" + name;
+        const auto serial = ReadTextFile(base + "/serial");
+        const auto busnum = ReadTextFile(base + "/busnum");
+        if (!serial || serial->empty() || !busnum || busnum->empty())
+        {
+            continue;
+        }
+
+        const std::string root = "/sys/bus/usb/devices/usb" + *busnum;
+        UsbCameraLocation location;
+        location.sysfs_name = name;
+        location.bus = *busnum;
+        location.controller = ReadTextFile(root + "/serial").value_or("bus" + *busnum);
+        cameras[*serial] = location;
+    }
+
+    closedir(dir);
+    return cameras;
+}
+
+int64_t ReadUsbfsMemoryMb()
+{
+    return ReadInt64File("/sys/module/usbcore/parameters/usbfs_memory_mb").value_or(0);
 }
 
 bool TrySetEnumValue(CEnumParameter& parameter, const std::string& value)
@@ -217,6 +355,22 @@ std::optional<int64_t> ReadIntegerNode(INodeMap& node_map, const char* name)
     try
     {
         CIntegerParameter parameter(node_map, name);
+        if (parameter.IsValid() && IsReadable(parameter.GetNode()))
+        {
+            return parameter.GetValue();
+        }
+    }
+    catch (const GenericException&)
+    {
+    }
+    return std::nullopt;
+}
+
+std::optional<double> ReadFloatNode(INodeMap& node_map, const char* name)
+{
+    try
+    {
+        CFloatParameter parameter(node_map, name);
         if (parameter.IsValid() && IsReadable(parameter.GetNode()))
         {
             return parameter.GetValue();
@@ -459,6 +613,16 @@ public:
         return true;
     }
 
+    void Deinitialize()
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (initialized_ && gst_deinit_)
+        {
+            gst_deinit_();
+            initialized_ = false;
+        }
+    }
+
     GstElement* ParseLaunch(const std::string& description, std::string& error)
     {
         GError* parse_error = nullptr;
@@ -515,6 +679,7 @@ public:
 private:
     using GErrorFreeFn = void (*)(GError*);
     using GstInitCheckFn = gboolean (*)(int*, char***, GError**);
+    using GstDeinitFn = void (*)();
     using GstParseLaunchFn = GstElement* (*)(const gchar*, GError**);
     using GstBinGetByNameFn = GstElement* (*)(GstElement*, const gchar*);
     using GstElementSetStateFn = GstStateChangeReturn (*)(GstElement*, GstState);
@@ -566,6 +731,7 @@ private:
 
         if (!LoadSymbol(glib_handle_, "g_error_free", g_error_free_, load_error_) ||
             !LoadSymbol(gst_handle_, "gst_init_check", gst_init_check_, load_error_) ||
+            !LoadSymbol(gst_handle_, "gst_deinit", gst_deinit_, load_error_) ||
             !LoadSymbol(gst_handle_, "gst_parse_launch", gst_parse_launch_, load_error_) ||
             !LoadSymbol(gst_handle_, "gst_bin_get_by_name", gst_bin_get_by_name_, load_error_) ||
             !LoadSymbol(gst_handle_, "gst_element_set_state", gst_element_set_state_, load_error_) ||
@@ -595,6 +761,7 @@ private:
     void* gst_app_handle_ = nullptr;
     GErrorFreeFn g_error_free_ = nullptr;
     GstInitCheckFn gst_init_check_ = nullptr;
+    GstDeinitFn gst_deinit_ = nullptr;
     GstParseLaunchFn gst_parse_launch_ = nullptr;
     GstBinGetByNameFn gst_bin_get_by_name_ = nullptr;
     GstElementSetStateFn gst_element_set_state_ = nullptr;
@@ -637,8 +804,9 @@ std::string BuildPipelineDescription(uint32_t width,
        << "caps=\"video/x-raw,format=(string)" << caps_format
        << ",width=(int)" << width
        << ",height=(int)" << height
-       << "\" ! queue leaky=downstream max-size-buffers=1 max-size-bytes=0 max-size-time=0 ! "
-       << "videoconvert n-threads=1 ! ";
+       << "\" ! queue leaky=downstream max-size-buffers=2 max-size-bytes=0 max-size-time=0 ! "
+       << "videoconvert n-threads=2 ! "
+       << "queue leaky=downstream max-size-buffers=2 max-size-bytes=0 max-size-time=0 ! ";
     os << sink_name << BuildSinkProperties(sink_name);
     return os.str();
 }
@@ -785,6 +953,7 @@ private:
 
 struct FrameSlot
 {
+    CGrabResultPtr result;
     std::vector<uint8_t> bytes;
     CPylonImage image;
 };
@@ -795,6 +964,8 @@ struct WorkerSnapshot
     uint64_t displayed = 0;
     uint64_t skipped = 0;
     uint64_t write_errors = 0;
+    uint64_t max_host_gap_us = 0;
+    uint64_t max_cam_gap_us = 0;
     std::string label;
     std::string pixel_format;
     std::string output_format;
@@ -804,10 +975,11 @@ struct WorkerSnapshot
 class CameraWorker
 {
 public:
-    CameraWorker(size_t index, IPylonDevice* device, const Options& options)
+    CameraWorker(size_t index, IPylonDevice* device, const Options& options, CameraTopology topology)
         : index_(index)
         , camera_(device)
         , options_(options)
+        , topology_(std::move(topology))
     {
         label_ = "cam" + std::to_string(index_);
     }
@@ -817,9 +989,17 @@ public:
         Stop();
     }
 
-    void Start()
+    void Prepare()
     {
         Configure();
+    }
+
+    void Start()
+    {
+        if (!camera_.IsOpen())
+        {
+            Configure();
+        }
         stopping_ = false;
         display_thread_ = std::thread(&CameraWorker::DisplayLoop, this);
         camera_.StartGrabbing(GrabStrategy_LatestImageOnly, GrabLoop_ProvidedByUser);
@@ -832,7 +1012,7 @@ public:
             std::lock_guard<std::mutex> lock(mutex_);
             stopping_ = true;
         }
-        cv_.notify_all();
+        display_cv_.notify_all();
 
         if (camera_.IsGrabbing())
         {
@@ -854,15 +1034,31 @@ public:
         {
             camera_.Close();
         }
+
+        // Reset internal state so a subsequent Start() reconfigures display
+        // and gap tracking from scratch.
+        display_started_ = false;
+        sink_in_use_.clear();
+        ready_seq_ = 0;
+        next_seq_ = 0;
+        ready_index_ = kNoSlot;
+        display_index_ = kNoSlot;
+        prev_host_time_valid_ = false;
+        prev_cam_ts_valid_ = false;
+        max_host_gap_us_.store(0, std::memory_order_relaxed);
+        max_cam_gap_us_.store(0, std::memory_order_relaxed);
+        notes_.clear();
     }
 
-    WorkerSnapshot Snapshot() const
+    WorkerSnapshot Snapshot()
     {
         WorkerSnapshot snapshot;
         snapshot.grabbed = grabbed_.load();
         snapshot.displayed = displayed_.load();
         snapshot.skipped = skipped_.load();
         snapshot.write_errors = write_errors_.load();
+        snapshot.max_host_gap_us = max_host_gap_us_.exchange(0, std::memory_order_relaxed);
+        snapshot.max_cam_gap_us = max_cam_gap_us_.exchange(0, std::memory_order_relaxed);
         snapshot.label = label_;
         snapshot.pixel_format = current_pixel_format_;
         snapshot.output_format = output_format_.description;
@@ -889,6 +1085,14 @@ public:
             std::cout << " camera_pixel_format=" << current_pixel_format_;
         }
         std::cout << '\n';
+        if (topology_.detected)
+        {
+            std::cout << "  USB=" << topology_.sysfs_name
+                      << " bus=" << topology_.bus
+                      << " controller=" << topology_.controller
+                      << " cameras_on_controller=" << topology_.controller_camera_count
+                      << '\n';
+        }
         for (const std::string& note : notes_)
         {
             std::cout << "  " << note << '\n';
@@ -896,8 +1100,13 @@ public:
     }
 
 private:
-    int64_t SelectThroughputLimit() const
+    int64_t SelectThroughputLimit(int64_t payload_bytes) const
     {
+        (void)payload_bytes;
+        if (options_.throughput_limit_force_off)
+        {
+            return 0;
+        }
         if (options_.throughput_limit > 0)
         {
             return options_.throughput_limit;
@@ -906,18 +1115,40 @@ private:
         {
             return std::max<int64_t>(1, options_.throughput_budget / static_cast<int64_t>(options_.camera_count));
         }
-        if (options_.camera_count >= 2)
-        {
-            return kAutoThroughputLimitMultiCam;
-        }
         return 0;
+    }
+
+    double SelectAcquisitionFrameRate(int64_t payload_bytes, std::string& reason) const
+    {
+        if (options_.target_fps > 0.0)
+        {
+            reason = "target";
+            return options_.target_fps;
+        }
+
+        if (payload_bytes <= 0 || options_.shared_usb_controller_budget <= 0 || topology_.controller_camera_count <= 1)
+        {
+            return 0.0;
+        }
+
+        const double per_camera_budget =
+            static_cast<double>(options_.shared_usb_controller_budget) /
+            static_cast<double>(topology_.controller_camera_count);
+        reason = "auto_usb";
+        return per_camera_budget / static_cast<double>(payload_bytes);
     }
 
     void Configure()
     {
         model_ = camera_.GetDeviceInfo().GetModelName();
         serial_ = camera_.GetDeviceInfo().GetSerialNumber();
-        camera_.MaxNumBuffer = options_.max_num_buffer;
+        size_t buffers = options_.max_num_buffer;
+        if (options_.camera_count >= 2 && buffers < 16)
+        {
+            buffers = 16;
+            notes_.push_back("MaxNumBuffer(auto)=16");
+        }
+        camera_.MaxNumBuffer = buffers;
         camera_.OutputQueueSize = 1;
         camera_.Open();
         CAcquireContinuousConfiguration().OnOpened(camera_);
@@ -928,8 +1159,8 @@ private:
         int64_t transfer_size = options_.max_transfer_size;
         if (transfer_size <= 0 && options_.camera_count >= 3)
         {
-            transfer_size = 1048576;
-            notes_.push_back("MaxTransferSize(auto)=1048576");
+            transfer_size = 262144;
+            notes_.push_back("MaxTransferSize(auto)=262144");
         }
         if (transfer_size > 0)
         {
@@ -938,8 +1169,16 @@ private:
         int64_t queued_urbs = options_.num_max_queued_urbs;
         if (queued_urbs <= 0 && options_.camera_count >= 3)
         {
-            queued_urbs = 32;
-            notes_.push_back("NumMaxQueuedUrbs(auto)=32");
+            queued_urbs = 16;
+            const int64_t usbfs_memory_mb = ReadUsbfsMemoryMb();
+            if (usbfs_memory_mb > 0 && transfer_size > 0)
+            {
+                const int64_t usbfs_bytes = usbfs_memory_mb * 1024 * 1024;
+                const int64_t per_camera_bytes =
+                    (usbfs_bytes * 3) / (4 * static_cast<int64_t>(options_.camera_count));
+                queued_urbs = std::clamp<int64_t>(per_camera_bytes / transfer_size, 8, 64);
+            }
+            notes_.push_back("NumMaxQueuedUrbs(auto_usbfs)=" + std::to_string(queued_urbs));
         }
         if (queued_urbs > 0)
         {
@@ -955,38 +1194,10 @@ private:
             notes_.push_back("NumMaxQueuedUrbs(current)=" + std::to_string(*value));
         }
 
-        const int64_t throughput_limit = SelectThroughputLimit();
-
-        if (throughput_limit > 0)
-        {
-            OverrideEnumNode(node_map, "DeviceLinkThroughputLimitMode", "On", notes_);
-            OverrideIntegerNode(node_map, "DeviceLinkThroughputLimit", throughput_limit, notes_);
-            if (options_.throughput_budget > 0)
-            {
-                notes_.push_back("ThroughputBudget(total)=" + std::to_string(options_.throughput_budget));
-                notes_.push_back("ThroughputBudget(per_camera)=" + std::to_string(throughput_limit));
-            }
-        }
-        else
-        {
-            if (OverrideEnumNode(node_map, "DeviceLinkThroughputLimitMode", "Off", notes_))
-            {
-                notes_.push_back("ThroughputLimit(disabled)");
-            }
-            else
-            {
-                notes_.push_back("ThroughputLimit(disable not supported)");
-            }
-        }
-
-        if (const auto value = ReadEnumNode(node_map, "DeviceLinkThroughputLimitMode"))
-        {
-            notes_.push_back("DeviceLinkThroughputLimitMode(current)=" + *value);
-        }
-        if (const auto value = ReadIntegerNode(node_map, "DeviceLinkThroughputLimit"))
-        {
-            notes_.push_back("DeviceLinkThroughputLimit(current)=" + std::to_string(*value));
-        }
+        // Keep frame cadence stable by disabling camera-side auto loops when available.
+        OverrideEnumNode(node_map, "ExposureAuto", "Off", notes_);
+        OverrideEnumNode(node_map, "GainAuto", "Off", notes_);
+        OverrideEnumNode(node_map, "BalanceWhiteAuto", "Off", notes_);
 
         CEnumParameter pixel_format(node_map, "PixelFormat");
         if (pixel_format.IsValid() && IsWritable(pixel_format.GetNode()))
@@ -1003,7 +1214,6 @@ private:
             else
             {
                 static const std::array<const char*, 10> kPreferredFormats{
-                    "Mono8",
                     "BayerRG8",
                     "BayerGR8",
                     "BayerGB8",
@@ -1013,6 +1223,7 @@ private:
                     "RGB8Packed",
                     "BGR8",
                     "BGR8Packed",
+                    "Mono8",
                 };
                 for (const char* candidate : kPreferredFormats)
                 {
@@ -1028,6 +1239,129 @@ private:
             if (configured)
             {
                 notes_.push_back("PixelFormat(selected)=" + current_pixel_format_);
+            }
+        }
+
+        const int64_t payload_for_limit = ReadIntegerNode(node_map, "PayloadSize").value_or(0);
+        std::string frame_rate_reason;
+        const double acquisition_frame_rate = SelectAcquisitionFrameRate(payload_for_limit, frame_rate_reason);
+        try
+        {
+            CBooleanParameter enable(node_map, "AcquisitionFrameRateEnable");
+            if (enable.IsValid() && IsWritable(enable.GetNode()))
+            {
+                const bool wanted = acquisition_frame_rate > 0.0;
+                enable.SetValue(wanted);
+                notes_.push_back(std::string("AcquisitionFrameRateEnable=") + (wanted ? "true" : "false"));
+            }
+        }
+        catch (const GenericException&)
+        {
+        }
+        if (acquisition_frame_rate > 0.0)
+        {
+            try
+            {
+                CFloatParameter rate(node_map, "AcquisitionFrameRate");
+                if (rate.IsValid() && IsWritable(rate.GetNode()))
+                {
+                    rate.TrySetValue(acquisition_frame_rate, FloatValueCorrection_ClipToRange);
+                    std::ostringstream os;
+                    os << "AcquisitionFrameRate(" << frame_rate_reason << ")=" << rate.GetValue();
+                    notes_.push_back(os.str());
+                }
+            }
+            catch (const GenericException&)
+            {
+            }
+        }
+
+        const int64_t throughput_limit = SelectThroughputLimit(payload_for_limit);
+
+        if (throughput_limit > 0)
+        {
+            OverrideEnumNode(node_map, "DeviceLinkThroughputLimitMode", "On", notes_);
+            OverrideIntegerNode(node_map, "DeviceLinkThroughputLimit", throughput_limit, notes_);
+            if (options_.throughput_budget > 0)
+            {
+                notes_.push_back("ThroughputBudget(total)=" + std::to_string(options_.throughput_budget));
+                notes_.push_back("ThroughputBudget(per_camera)=" + std::to_string(throughput_limit));
+            }
+        }
+        else
+        {
+            if (OverrideEnumNode(node_map, "DeviceLinkThroughputLimitMode", "Off", notes_))
+            {
+                notes_.push_back("ThroughputLimit(disabled)");
+                if (options_.throughput_limit == 0 && options_.throughput_budget == 0)
+                {
+                    notes_.push_back("ThroughputLimit(auto_policy)=disabled; AcquisitionFrameRate is the primary throttle");
+                }
+            }
+            else
+            {
+                notes_.push_back("ThroughputLimit(disable not supported)");
+            }
+        }
+
+        if (const auto value = ReadEnumNode(node_map, "DeviceLinkThroughputLimitMode"))
+        {
+            notes_.push_back("DeviceLinkThroughputLimitMode(current)=" + *value);
+        }
+        if (const auto value = ReadIntegerNode(node_map, "DeviceLinkThroughputLimit"))
+        {
+            notes_.push_back("DeviceLinkThroughputLimit(current)=" + std::to_string(*value));
+        }
+
+        if (const auto value = ReadFloatNode(node_map, "ResultingFrameRate"))
+        {
+            std::ostringstream os;
+            os << "ResultingFrameRate(current)=" << *value;
+            notes_.push_back(os.str());
+        }
+        if (const auto value = ReadFloatNode(node_map, "ExposureTime"))
+        {
+            std::ostringstream os;
+            os << "ExposureTime(current_us)=" << *value;
+            notes_.push_back(os.str());
+        }
+        if (const auto value = ReadIntegerNode(node_map, "PayloadSize"))
+        {
+            notes_.push_back("PayloadSize(current_bytes)=" + std::to_string(*value));
+        }
+        if (const auto value = ReadIntegerNode(node_map, "DeviceLinkCurrentThroughput"))
+        {
+            notes_.push_back("DeviceLinkCurrentThroughput(current_Bps)=" + std::to_string(*value));
+        }
+        if (const auto value = ReadIntegerNode(node_map, "BslDeviceLinkCurrentThroughput"))
+        {
+            notes_.push_back("BslDeviceLinkCurrentThroughput(current_Bps)=" + std::to_string(*value));
+        }
+
+        // Estimate host-side conversion write bandwidth for display path diagnostics.
+        if (const auto payload = ReadIntegerNode(node_map, "PayloadSize"))
+        {
+            int64_t estimated_display_bytes = 0;
+            if (const auto width = ReadIntegerNode(node_map, "Width"))
+            {
+                if (const auto height = ReadIntegerNode(node_map, "Height"))
+                {
+                    estimated_display_bytes = (*width) * (*height) * 3;
+                    notes_.push_back("DisplayBytesPerFrame(estimated)=" + std::to_string(estimated_display_bytes));
+                }
+            }
+            if (estimated_display_bytes > 0)
+            {
+                if (const auto fps = ReadFloatNode(node_map, "ResultingFrameRate"))
+                {
+                    const double input_bw = (*payload) * (*fps);
+                    const double output_bw = static_cast<double>(estimated_display_bytes) * (*fps);
+                    std::ostringstream os;
+                    os << "HostBandwidthEstimate(in_Bps/out_Bps)="
+                       << static_cast<int64_t>(input_bw) << '/'
+                       << static_cast<int64_t>(output_bw);
+                    notes_.push_back(os.str());
+                }
             }
         }
     }
@@ -1057,6 +1391,37 @@ private:
                 grabbed_.fetch_add(1);
                 skipped_.fetch_add(result->GetNumberOfSkippedImages());
 
+                {
+                    const auto now = std::chrono::steady_clock::now();
+                    if (prev_host_time_valid_)
+                    {
+                        const uint64_t host_gap_us = static_cast<uint64_t>(
+                            std::chrono::duration_cast<std::chrono::microseconds>(now - prev_host_time_).count());
+                        uint64_t prev_max = max_host_gap_us_.load(std::memory_order_relaxed);
+                        while (host_gap_us > prev_max &&
+                               !max_host_gap_us_.compare_exchange_weak(prev_max, host_gap_us,
+                                                                       std::memory_order_relaxed))
+                        {
+                        }
+                    }
+                    prev_host_time_ = now;
+                    prev_host_time_valid_ = true;
+
+                    const uint64_t cam_ts_ns = result->GetTimeStamp();
+                    if (prev_cam_ts_valid_ && cam_ts_ns >= prev_cam_ts_)
+                    {
+                        const uint64_t cam_gap_us = (cam_ts_ns - prev_cam_ts_) / 1000ULL;
+                        uint64_t prev_max = max_cam_gap_us_.load(std::memory_order_relaxed);
+                        while (cam_gap_us > prev_max &&
+                               !max_cam_gap_us_.compare_exchange_weak(prev_max, cam_gap_us,
+                                                                      std::memory_order_relaxed))
+                        {
+                        }
+                    }
+                    prev_cam_ts_ = cam_ts_ns;
+                    prev_cam_ts_valid_ = true;
+                }
+
                 const OutputFormat format = SelectOutputFormat(result->GetPixelType());
                 const bool needs_reset =
                     !display_started_ ||
@@ -1071,14 +1436,17 @@ private:
                 }
 
                 const size_t slot_index = AcquireWritableSlot();
-                WriteSlot(result, slot_index);
+                FrameSlot& slot = slots_[slot_index];
+                slot.result = result;
+                ConvertHeldResult(slot, frame_bytes_);
+                slot.result.Release();
 
                 {
                     std::lock_guard<std::mutex> lock(mutex_);
                     ready_index_ = slot_index;
                     ready_seq_ = ++next_seq_;
                 }
-                cv_.notify_one();
+                display_cv_.notify_one();
             }
         }
         catch (const GenericException& e)
@@ -1094,7 +1462,7 @@ private:
             std::lock_guard<std::mutex> lock(mutex_);
             stopping_ = true;
         }
-        cv_.notify_all();
+        display_cv_.notify_all();
     }
 
     void DisplayLoop()
@@ -1108,7 +1476,7 @@ private:
 
             {
                 std::unique_lock<std::mutex> lock(mutex_);
-                cv_.wait(lock, [&] {
+                display_cv_.wait(lock, [&] {
                     return stopping_ || ready_seq_ > consumed_seq;
                 });
 
@@ -1124,7 +1492,8 @@ private:
             }
 
             std::string error;
-            if (!display_.WriteFrame(slots_[slot_index].bytes.data(), frame_bytes, error))
+            FrameSlot& slot = slots_[slot_index];
+            if (!display_.WriteFrame(slot.bytes.data(), frame_bytes, error))
             {
                 write_errors_.fetch_add(1);
                 Fail(label_ + ": " + error);
@@ -1158,6 +1527,7 @@ private:
 
         for (FrameSlot& slot : slots_)
         {
+            slot.result.Release();
             slot.image.Release();
             slot.bytes.assign(frame_bytes_, 0);
             if (format.mode == CopyMode::ConvertToBgr)
@@ -1219,9 +1589,13 @@ private:
         throw std::runtime_error(label_ + ": no writable frame slot available");
     }
 
-    void WriteSlot(const CGrabResultPtr& result, size_t slot_index)
+    void ConvertHeldResult(FrameSlot& slot, size_t frame_bytes)
     {
-        FrameSlot& slot = slots_[slot_index];
+        const CGrabResultPtr& result = slot.result;
+        if (!result)
+        {
+            return;
+        }
 
         if (output_format_.mode == CopyMode::ConvertToBgr)
         {
@@ -1241,9 +1615,9 @@ private:
         const size_t row_bytes = width_ * output_format_.bytes_per_pixel;
         const size_t src_stride = row_bytes + result->GetPaddingX();
 
-        if (result->GetPaddingX() == 0 && result->GetImageSize() == frame_bytes_)
+        if (result->GetPaddingX() == 0 && result->GetImageSize() == frame_bytes)
         {
-            std::memcpy(dst, src, frame_bytes_);
+            std::memcpy(dst, src, frame_bytes);
             return;
         }
 
@@ -1269,12 +1643,13 @@ private:
 
         failed_.store(true);
         g_stop_requested.store(true);
-        cv_.notify_all();
+        display_cv_.notify_all();
     }
 
     size_t index_;
     CInstantCamera camera_;
     const Options& options_;
+    CameraTopology topology_;
 
     std::string label_;
     std::string model_;
@@ -1288,7 +1663,7 @@ private:
     DisplayProcess display_;
 
     mutable std::mutex mutex_;
-    std::condition_variable cv_;
+    std::condition_variable display_cv_;
     bool stopping_ = false;
     bool display_started_ = false;
     size_t ready_index_ = kNoSlot;
@@ -1307,6 +1682,12 @@ private:
     std::atomic<uint64_t> displayed_{0};
     std::atomic<uint64_t> skipped_{0};
     std::atomic<uint64_t> write_errors_{0};
+    std::atomic<uint64_t> max_host_gap_us_{0};
+    std::atomic<uint64_t> max_cam_gap_us_{0};
+    std::chrono::steady_clock::time_point prev_host_time_{};
+    bool prev_host_time_valid_{false};
+    uint64_t prev_cam_ts_{0};
+    bool prev_cam_ts_valid_{false};
     std::atomic<bool> failed_{false};
     std::string failure_message_;
 };
@@ -1363,6 +1744,38 @@ DeviceInfoList_t SelectDevices(const Options& options)
     return selected;
 }
 
+std::vector<CameraTopology> DetectCameraTopologies(const DeviceInfoList_t& devices)
+{
+    const auto usb_by_serial = DiscoverUsbCamerasBySerial();
+    std::vector<CameraTopology> topologies(devices.size());
+    std::map<std::string, size_t> controller_counts;
+
+    for (size_t i = 0; i < devices.size(); ++i)
+    {
+        const std::string serial = devices[i].GetSerialNumber().c_str();
+        const auto it = usb_by_serial.find(serial);
+        if (it != usb_by_serial.end())
+        {
+            topologies[i].detected = true;
+            topologies[i].sysfs_name = it->second.sysfs_name;
+            topologies[i].bus = it->second.bus;
+            topologies[i].controller = it->second.controller;
+        }
+        else
+        {
+            topologies[i].controller = "unknown";
+        }
+        ++controller_counts[topologies[i].controller];
+    }
+
+    for (CameraTopology& topology : topologies)
+    {
+        topology.controller_camera_count = controller_counts[topology.controller];
+    }
+
+    return topologies;
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -1385,6 +1798,7 @@ int main(int argc, char** argv)
         } pylon_guard;
 
         const DeviceInfoList_t devices = SelectDevices(options);
+        const std::vector<CameraTopology> topologies = DetectCameraTopologies(devices);
 
         std::cout << "Using " << devices.size() << " camera(s)\n";
         std::cout << "Preferred sinks: " << Join(options.sink_candidates, ", ") << "\n\n";
@@ -1395,10 +1809,15 @@ int main(int argc, char** argv)
         CTlFactory& factory = CTlFactory::GetInstance();
         for (size_t i = 0; i < devices.size(); ++i)
         {
-            workers.push_back(std::make_unique<CameraWorker>(i, factory.CreateDevice(devices[i]), options));
-            workers.back()->Start();
+            workers.push_back(std::make_unique<CameraWorker>(i, factory.CreateDevice(devices[i]), options, topologies[i]));
+            workers.back()->Prepare();
             workers.back()->PrintConfiguration();
             std::cout << '\n';
+        }
+
+        for (auto& worker : workers)
+        {
+            worker->Start();
         }
 
         std::vector<WorkerSnapshot> previous(workers.size());
@@ -1427,6 +1846,8 @@ int main(int argc, char** argv)
                           << " grabbed_fps=" << grab_delta
                           << " displayed_fps=" << display_delta
                           << " skipped_total=" << current.skipped
+                          << " max_host_gap_ms=" << (current.max_host_gap_us / 1000)
+                          << " max_cam_gap_ms=" << (current.max_cam_gap_us / 1000)
                           << " sink=" << current.sink
                           << " output=" << current.output_format
                           << '\n';
@@ -1461,7 +1882,11 @@ int main(int argc, char** argv)
         }
 
         workers.clear();
-        return ok ? 0 : 1;
+        GStreamerApi::Instance().Deinitialize();
+        PylonTerminate();
+        std::cout << std::flush;
+        std::cerr << std::flush;
+        _exit(ok ? 0 : 1);
     }
     catch (const GenericException& e)
     {
